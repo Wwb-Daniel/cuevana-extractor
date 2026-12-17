@@ -3,6 +3,7 @@ const os = require('os');
 const fs = require('fs');
 const https = require('https');
 const { spawn, execSync } = require('child_process');
+const { uploadToR2: uploadToR2Node } = require('./upload_to_r2');
 
 // ============================================================
 // SYNC SERIES — sync_series.js
@@ -69,7 +70,7 @@ function getChromePath() {
     return null;
 }
 
-function fetchHtml(url, maxRedirects = 5) {
+function fetchHtmlWithMeta(url, maxRedirects = 5) {
     return new Promise((resolve, reject) => {
         if (maxRedirects <= 0) return reject(new Error('Demasiados redireccionamientos'));
         https.get(url, {
@@ -81,13 +82,19 @@ function fetchHtml(url, maxRedirects = 5) {
                     const parsed = new URL(url);
                     redirectUrl = `${parsed.protocol}//${parsed.host}${redirectUrl}`;
                 }
-                return fetchHtml(redirectUrl, maxRedirects - 1).then(resolve).catch(reject);
+                res.resume();
+                return fetchHtmlWithMeta(redirectUrl, maxRedirects - 1).then(resolve).catch(reject);
             }
             let data = '';
             res.on('data', (chunk) => data += chunk);
-            res.on('end', () => resolve(data));
+            res.on('end', () => resolve({ html: data, finalUrl: url, statusCode: res.statusCode }));
         }).on('error', (err) => reject(err));
     });
+}
+
+async function fetchHtml(url, maxRedirects = 5) {
+    const res = await fetchHtmlWithMeta(url, maxRedirects);
+    return res.html;
 }
 
 function reFindAll(text, regex) {
@@ -99,44 +106,67 @@ function reFindAll(text, regex) {
     return matches;
 }
 
-function sortedUnique(arr) {
-    return Array.from(new Set(arr)).sort();
+function resolveRelativeUrl(link, baseOrigin) {
+    if (!link) return link;
+    if (link.startsWith('http://') || link.startsWith('https://')) return link;
+    if (link.startsWith('//')) return 'https:' + link;
+    return baseOrigin + (link.startsWith('/') ? link : '/' + link);
 }
 
 async function getSeriesEpisodes(seriesUrl, seriesSlug, chromePath) {
-    const episodes = [];
+    const episodesMap = new Map();
     try {
-        const html = await fetchHtml(seriesUrl);
-        const seasonLinks = sortedUnique(reFindAll(html, /href=["']?([^"'\s>]*(?:temporada-\d+))["']?/g));
-        
-        for (const seasonLink of seasonLinks) {
-            let sLink = seasonLink;
-            if (!sLink.startsWith('http')) sLink = 'https://cuevana3i.sbs' + sLink;
-            
-            const seasonHtml = await fetchHtml(sLink);
-            const episodeLinks = sortedUnique(reFindAll(seasonHtml, /href=["']?([^"'\s>]*(?:episodio-\d+x\d+))["']?/g));
-            
-            for (const epLink of episodeLinks) {
-                let eLink = epLink;
-                if (!eLink.startsWith('http')) eLink = 'https://cuevana3i.sbs' + eLink;
-                
-                const epCode = eLink.split('episodio-')[1]; // ej. 1x1
-                const parts = epCode.split('x');
-                const season = parseInt(parts[0]);
-                const episode = parseInt(parts[1]);
-                
-                episodes.push({
-                    epUrl: eLink,
-                    seriesSlug,
-                    season,
-                    episode
-                });
+        const { html, finalUrl } = await fetchHtmlWithMeta(seriesUrl);
+        const seriesOrigin = new URL(finalUrl || seriesUrl).origin;
+        const rawSeasonLinks = Array.from(new Set(
+            reFindAll(html, /href=["']?([^"'\s>]*(?:temporada-\d+))["']?/g)
+                .map(l => resolveRelativeUrl(l, seriesOrigin))
+        ));
+
+        // Ordenar temporadas NUMÉRICAMENTE (1, 2, ..., 10 en vez de 1, 10, 2)
+        const seasonEntries = rawSeasonLinks
+            .map(link => {
+                const m = link.match(/temporada-(\d+)/);
+                return m ? { link, seasonNum: parseInt(m[1], 10) } : null;
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.seasonNum - b.seasonNum);
+
+        const seenSeasons = new Set();
+        for (const { link: sLink, seasonNum } of seasonEntries) {
+            if (seenSeasons.has(seasonNum)) continue;
+            seenSeasons.add(seasonNum);
+
+            const { html: seasonHtml, finalUrl: finalSeasonUrl } = await fetchHtmlWithMeta(sLink);
+            const seasonOrigin = new URL(finalSeasonUrl || sLink).origin;
+            const episodeLinks = Array.from(new Set(
+                reFindAll(seasonHtml, /href=["']?([^"'\s>]*(?:episodio-\d+x\d+))["']?/g)
+                    .map(l => resolveRelativeUrl(l, seasonOrigin))
+            ));
+
+            for (const eLink of episodeLinks) {
+                const m = eLink.match(/episodio-(\d+)x(\d+)/);
+                if (!m) continue;
+                const season = parseInt(m[1], 10);
+                const episode = parseInt(m[2], 10);
+                const key = `${season}x${episode}`;
+                if (!episodesMap.has(key)) {
+                    episodesMap.set(key, {
+                        epUrl: eLink,
+                        seriesSlug,
+                        season,
+                        episode
+                    });
+                }
             }
         }
     } catch (err) {
         console.error(`Error al obtener episodios de la serie ${seriesSlug}:`, err.message);
     }
-    return episodes;
+
+    // Ordenar episodios en estricto orden numérico (temporada ASC, episodio ASC)
+    return Array.from(episodesMap.values())
+        .sort((a, b) => (a.season - b.season) || (a.episode - b.episode));
 }
 
 function decryptToken(tokenString) {
@@ -217,29 +247,65 @@ async function extractM3u8(playerUrl, chromePath) {
     await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
     const streams = [];
     const seen = new Set();
-    page.on('request', req => {
-        const u = req.url();
-        if (seen.has(u)) return;
-        // Solo playlists HLS o MP4 reales: se evalúa el pathname (no el query string,
-        // p.ej. ping.gif de JWPlayer lleva '.mp4' en sus parámetros)
+    let activeEmbedReferer = playerUrl;
+
+    const captureStream = (u, referer) => {
+        if (!u || seen.has(u)) return;
         let pathname = '';
         try { pathname = new URL(u).pathname; } catch (_) { return; }
         if (/\.m3u8$/i.test(pathname) || /\.mp4$/i.test(pathname)) {
             seen.add(u);
-            // Guardar el Referer real (el del iframe del reproductor), el CDN lo exige
-            const referer = req.headers()['referer'] || (req.frame() && req.frame().url()) || playerUrl;
-            streams.push({ url: u, referer, isMaster: /master/i.test(pathname) });
+            const ref = referer || activeEmbedReferer || playerUrl;
+            streams.push({ url: u, referer: ref, isMaster: /master/i.test(pathname) });
             console.log(`✨ Stream capturado: ${u}`);
         }
+    };
+
+    page.on('request', req => {
+        const ref = req.headers()['referer'] || (req.frame() && req.frame().url()) || activeEmbedReferer;
+        captureStream(req.url(), ref);
     });
+    page.on('response', res => {
+        const ref = res.request().headers()['referer'] || activeEmbedReferer;
+        captureStream(res.url(), ref);
+    });
+
     try {
-        // 'networkidle2' nunca se alcanza en páginas con anuncios -> timeout. Usar domcontentloaded.
-        await page.goto(playerUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-        for (let i = 0; i < 6 && !streams.length; i++) {
-            await new Promise(r => setTimeout(r, 3000));
+        await page.goto(playerUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await new Promise(r => setTimeout(r, 2500));
+
+        // Si el wrapper embebe el reproductor en un iframe (morencius.com, /v/, /e/), navegar directo a él
+        if (!streams.length) {
+            let iframeUrl = null;
+            for (const frame of page.frames()) {
+                const fu = frame.url();
+                if (fu && fu !== playerUrl && (fu.includes('morencius.com') || fu.includes('/v/') || fu.includes('/e/'))) {
+                    iframeUrl = fu;
+                    break;
+                }
+            }
+            if (iframeUrl) {
+                activeEmbedReferer = iframeUrl;
+                console.log(`[Puppeteer] Navegando al embed directo: ${iframeUrl}`);
+                await page.goto(iframeUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+                await new Promise(r => setTimeout(r, 2000));
+                await page.evaluate(() => {
+                    if (window.jwplayer && window.jwplayer()) window.jwplayer().play();
+                }).catch(() => {});
+                for (let i = 0; i < 12 && !streams.length; i++) {
+                    await new Promise(r => setTimeout(r, 1000));
+                }
+            }
+        }
+
+        for (let i = 0; i < 5 && !streams.length; i++) {
+            await page.evaluate(() => {
+                if (window.jwplayer && window.jwplayer()) window.jwplayer().play();
+            }).catch(() => {});
+            await new Promise(r => setTimeout(r, 2500));
             try { await page.mouse.click(640, 360); } catch (_) {}
         }
-        if (streams.length) await new Promise(r => setTimeout(r, 2000));
+        if (streams.length) await new Promise(r => setTimeout(r, 1500));
     } catch (e) {
         console.log('[Puppeteer] Error:', e.message);
     } finally {
@@ -250,43 +316,105 @@ async function extractM3u8(playerUrl, chromePath) {
     return streams;
 }
 
-function downloadAndRemux(stream, playerUrl, filename) {
+function runYtDlp(args) {
     return new Promise((resolve) => {
-        let referer = new URL(playerUrl).origin + '/';
-        if (stream && typeof stream === 'object') {
-            try { referer = new URL(stream.referer).origin + '/'; } catch (_) {}
-            stream = stream.url;
-        }
-        const tempTs = `temp_${Date.now()}.ts`;
-        console.log(`\n📥 Descargando HLS: ${tempTs}...`);
-        const child = spawn('yt-dlp', ['--no-update', '--referer', referer, '--extractor-args', 'generic:impersonate', '-o', tempTs, stream], { stdio: 'inherit' });
-        child.on('close', (code) => {
-            if (code === 0) {
-                try {
-                    let isFakePng = false;
-                    try {
-                        const fd = fs.openSync(tempTs, 'r');
-                        const header = Buffer.alloc(4);
-                        fs.readSync(fd, header, 0, 4, 0);
-                        fs.closeSync(fd);
-                        isFakePng = (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4E && header[3] === 0x47);
-                    } catch (_) {}
-                    const cmd = isFakePng
-                        ? `ffmpeg -y -f mpegts -i "${tempTs}" -c copy -movflags +faststart "${filename}"`
-                        : `ffmpeg -y -i "${tempTs}" -c copy -movflags +faststart "${filename}"`;
-                    execSync(cmd, { stdio: 'inherit' });
-                    if (fs.existsSync(tempTs)) fs.unlinkSync(tempTs);
-                    resolve(true);
-                } catch (err) {
-                    if (fs.existsSync(tempTs)) fs.unlinkSync(tempTs);
-                    resolve(false);
-                }
-            } else {
-                if (fs.existsSync(tempTs)) fs.unlinkSync(tempTs);
-                resolve(false);
-            }
-        });
+        const child = spawn('yt-dlp', args, { stdio: 'inherit' });
+        child.on('close', (code) => resolve(code === 0));
+        child.on('error', () => resolve(false));
     });
+}
+
+async function downloadAndRemux(stream, playerUrl, filename) {
+    const streamUrl = (stream && typeof stream === 'object') ? stream.url : stream;
+    const rawReferer = (stream && typeof stream === 'object' && stream.referer) ? stream.referer : playerUrl;
+
+    const refererCandidates = [];
+    if (rawReferer) refererCandidates.push(rawReferer);
+    try {
+        const originRef = new URL(rawReferer || playerUrl).origin + '/';
+        if (!refererCandidates.includes(originRef)) refererCandidates.push(originRef);
+    } catch (_) {}
+
+    const tempTs = `temp_${Date.now()}.ts`;
+    console.log(`\n📥 Descargando HLS: ${tempTs}...`);
+
+    let downloadedOk = false;
+    for (const ref of refererCandidates) {
+        const attempts = [
+            ['--no-update', '--concurrent-fragments', '5', '--referer', ref, '-o', tempTs, streamUrl],
+            ['--no-update', '--referer', ref, '--extractor-args', 'generic:impersonate', '-o', tempTs, streamUrl]
+        ];
+        for (const args of attempts) {
+            if (fs.existsSync(tempTs)) { try { fs.unlinkSync(tempTs); } catch (_) {} }
+            const ok = await runYtDlp(args);
+            if (ok && fs.existsSync(tempTs) && fs.statSync(tempTs).size > 100000) {
+                downloadedOk = true;
+                break;
+            }
+        }
+        if (downloadedOk) break;
+    }
+
+    if (!downloadedOk) {
+        if (fs.existsSync(tempTs)) { try { fs.unlinkSync(tempTs); } catch (_) {} }
+        return false;
+    }
+
+    try {
+        let isFakePng = false;
+        try {
+            const fd = fs.openSync(tempTs, 'r');
+            const header = Buffer.alloc(4);
+            fs.readSync(fd, header, 0, 4, 0);
+            fs.closeSync(fd);
+            isFakePng = (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4E && header[3] === 0x47);
+        } catch (_) {}
+        const cmd = isFakePng
+            ? `ffmpeg -y -f mpegts -i "${tempTs}" -c copy -movflags +faststart "${filename}"`
+            : `ffmpeg -y -i "${tempTs}" -c copy -movflags +faststart "${filename}"`;
+        execSync(cmd, { stdio: 'inherit' });
+        if (fs.existsSync(tempTs)) fs.unlinkSync(tempTs);
+        if (!fs.existsSync(filename)) return false;
+
+        // Validar que el MP4 resultante no tenga códec mp4v (PNG falso)
+        const fdOut = fs.openSync(filename, 'r');
+        const probe = Buffer.alloc(65536);
+        const bytesRead = fs.readSync(fdOut, probe, 0, probe.length, 0);
+        fs.closeSync(fdOut);
+        const probeStr = probe.subarray(0, bytesRead).toString('latin1');
+        if (probeStr.includes('mp4v') && !probeStr.includes('avc1')) {
+            console.error('❌ MP4 con códec mp4v (PNG falso). Descartando.');
+            try { fs.unlinkSync(filename); } catch (_) {}
+            return false;
+        }
+        return true;
+    } catch (err) {
+        if (fs.existsSync(tempTs)) { try { fs.unlinkSync(tempTs); } catch (_) {} }
+        if (fs.existsSync(filename)) { try { fs.unlinkSync(filename); } catch (_) {} }
+        return false;
+    }
+}
+
+async function uploadFileToR2(filename) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            console.log(`📤 Subiendo a R2 vía Node (intento ${attempt}/3)...`);
+            await uploadToR2Node(filename);
+            return true;
+        } catch (uploadErr) {
+            console.error(`⚠️ Error en intento ${attempt} de subida a R2:`, uploadErr.message);
+            if (attempt < 3) {
+                await new Promise(r => setTimeout(r, 8000));
+            }
+        }
+    }
+    try {
+        execSync(`python upload_to_r2.py "${filename}"`, { stdio: 'inherit' });
+        return true;
+    } catch (pyErr) {
+        console.error('❌ Falló subida a R2 (fallback Python):', pyErr.message);
+        return false;
+    }
 }
 
 // ──────────────────────────────────────────────────────────
@@ -461,65 +589,32 @@ async function syncSeries() {
 
         console.log(`\n⚡ Nuevo: S${candidate.season}E${candidate.episode} — '${candidate.seriesSlug}'`);
 
-        // b) Asegurar que la serie exista en premium_series
+        // b) Verificar si la serie ya existe en premium_series (NO crear serie vacía antes de tener episodios)
         const seriesCheck = await makeSupabaseRequest(`premium_series?id=eq.${candidate.seriesSlug}`, 'GET');
-        let isNewSeries = false;
-        if (!seriesCheck.data || seriesCheck.data.length === 0) {
-            isNewSeries = true;
-            console.log(`🆕 Creando entrada de serie: '${candidate.seriesSlug}'...`);
-            const seriesUrl = `https://cuevana3i.sbs/serie/${candidate.seriesSlug}`;
-            const sMeta = await scrapeSeriesMetadata(seriesUrl, chromePath);
-
-            if (sMeta && sMeta.title) {
-                const seriesRecord = {
-                    id: candidate.seriesSlug,
-                    title: sMeta.title,
-                    poster: sMeta.poster || 'https://cuevana3i.sbs/cuevana3.png',
-                    backdrop: sMeta.backdrop || sMeta.poster || 'https://cuevana3i.sbs/cuevana3.png',
-                    year: sMeta.year || new Date().getFullYear(),
-                    description: sMeta.description || '',
-                    genres: sMeta.genres || [],
-                    cast: '',
-                    rating: sMeta.rating || null
-                };
-                await makeSupabaseRequest('premium_series', 'POST', seriesRecord);
-                console.log(`✅ Serie '${sMeta.title}' creada.`);
-            } else {
-                console.log('⚠️  Sin metadatos de serie. Usando placeholder mínimo...');
-                const seriesRecord = {
-                    id: candidate.seriesSlug,
-                    title: candidate.seriesSlug.replace(/-/g, ' '),
-                    poster: 'https://cuevana3i.sbs/cuevana3.png',
-                    backdrop: 'https://cuevana3i.sbs/cuevana3.png',
-                    year: new Date().getFullYear(),
-                    description: '',
-                    genres: [],
-                    cast: '',
-                    rating: null
-                };
-                await makeSupabaseRequest('premium_series', 'POST', seriesRecord);
-            }
-
-            // Disparar workflow de descarga completa de la serie en background
+        const seriesExists = Boolean(seriesCheck.data && seriesCheck.data.length > 0);
+        if (!seriesExists) {
+            // Intentar disparar el workflow de descarga completa; él creará la serie SOLO al subir el primer episodio
+            let workflowDispatched = false;
             try {
                 const ghToken = process.env.GITHUB_TOKEN;
                 if (ghToken) {
-                    const targetUrl = `https://cuevana3i.sbs/serie/${candidate.seriesSlug}`;
+                    const epOrigin = (() => { try { return new URL(candidate.epUrl).origin; } catch (_) { return 'https://cuevana3i.sbs'; } })();
+                    const targetUrl = `${epOrigin}/serie/${candidate.seriesSlug}`;
                     const cmd = `gh workflow run download_series.yml -f series_url="${targetUrl}" -f seasons="all" -f episodes="all"`;
                     execSync(cmd, { env: { ...process.env, GH_TOKEN: ghToken }, stdio: 'inherit' });
                     console.log(`🚀 Workflow de descarga completa disparado para '${candidate.seriesSlug}'.`);
+                    workflowDispatched = true;
                 } else {
-                    console.log('⚠️  GITHUB_TOKEN no disponible. No se disparó la descarga completa.');
+                    console.log('⚠️  GITHUB_TOKEN no disponible. Se descargará el episodio aquí directamente.');
                 }
             } catch (triggerErr) {
-                console.error(`❌ Error al disparar workflow:`, triggerErr.message);
+                console.error(`❌ Error al disparar workflow (se continuará descargando en línea):`, triggerErr.message);
             }
-        }
 
-        // Si la serie es nueva, la descarga completa ya se mandó → saltar episodio individual
-        if (isNewSeries) {
-            console.log(`⏭️  Serie nueva, ya mandada a descargar completa. Saltando episodio individual.`);
-            continue;
+            if (workflowDispatched) {
+                console.log(`⏭️  Serie nueva mandada a download_series.yml. Saltando episodio individual.`);
+                continue;
+            }
         }
 
         // c) Descargar el episodio
@@ -540,30 +635,50 @@ async function syncSeries() {
             const streams = await extractM3u8(playerUrl, chromePath);
             if (streams && streams.length > 0) {
                 const filename = `${candidate.seriesSlug}_S${candidate.season}E${candidate.episode}.mp4`;
-                const downloaded = await downloadAndRemux(streams[0], playerUrl, filename);
+                let downloaded = false;
+                for (const streamObj of streams) {
+                    downloaded = await downloadAndRemux(streamObj, playerUrl, filename);
+                    if (downloaded) break;
+                }
                 if (downloaded) {
                     try {
-                        let uploadSuccess = false;
-                        for (let attempt = 1; attempt <= 3; attempt++) {
-                            try {
-                                console.log(`📤 Subiendo a R2 (intento ${attempt}/3)...`);
-                                execSync(`python upload_to_r2.py "${filename}"`, { stdio: 'inherit' });
-                                uploadSuccess = true;
-                                break;
-                            } catch (uploadErr) {
-                                console.error(`⚠️ Error en intento ${attempt} de subida a R2:`, uploadErr.message);
-                                if (attempt < 3) {
-                                    console.log('Esperando 10 segundos antes de reintentar...');
-                                    await new Promise(r => setTimeout(r, 10000));
-                                }
-                            }
-                        }
-
+                        const uploadSuccess = await uploadFileToR2(filename);
                         if (!uploadSuccess) {
-                            throw new Error(`Command failed: python upload_to_r2.py "${filename}"`);
+                            throw new Error(`No se pudo subir "${filename}" a R2`);
                         }
 
                         if (fs.existsSync(filename)) fs.unlinkSync(filename);
+
+                        // Si la serie aún no existía, crearla AHORA que ya tenemos al menos 1 episodio en R2
+                        if (!seriesExists) {
+                            const epOrigin = (() => { try { return new URL(candidate.epUrl).origin; } catch (_) { return 'https://cuevana3i.sbs'; } })();
+                            const seriesUrl = `${epOrigin}/serie/${candidate.seriesSlug}`;
+                            const sMeta = await scrapeSeriesMetadata(seriesUrl, chromePath);
+                            const seriesRecord = (sMeta && sMeta.title) ? {
+                                id: candidate.seriesSlug,
+                                title: sMeta.title,
+                                poster: sMeta.poster || 'https://cuevana3i.sbs/cuevana3.png',
+                                backdrop: sMeta.backdrop || sMeta.poster || 'https://cuevana3i.sbs/cuevana3.png',
+                                year: sMeta.year || new Date().getFullYear(),
+                                description: sMeta.description || '',
+                                genres: sMeta.genres || [],
+                                cast: '',
+                                rating: sMeta.rating || null
+                            } : {
+                                id: candidate.seriesSlug,
+                                title: candidate.seriesSlug.replace(/-/g, ' '),
+                                poster: 'https://cuevana3i.sbs/cuevana3.png',
+                                backdrop: 'https://cuevana3i.sbs/cuevana3.png',
+                                year: new Date().getFullYear(),
+                                description: '',
+                                genres: [],
+                                cast: '',
+                                rating: null
+                            };
+                            await makeSupabaseRequest('premium_series', 'POST', seriesRecord);
+                            console.log(`✅ Serie '${seriesRecord.title}' creada tras subir episodio.`);
+                        }
+
                         const epRecord = {
                             series_id: candidate.seriesSlug,
                             season_number: candidate.season,
@@ -583,7 +698,10 @@ async function syncSeries() {
                         } else {
                             console.error(`❌ Error al registrar episodio en Supabase (status ${res.status}):`, res.data);
                         }
-                    } catch (err) { console.error('Error al subir/registrar episodio:', err.message); }
+                    } catch (err) {
+                        console.error('Error al subir/registrar episodio:', err.message);
+                        if (fs.existsSync(filename)) { try { fs.unlinkSync(filename); } catch (_) {} }
+                    }
                 }
             }
         }
