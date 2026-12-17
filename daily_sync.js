@@ -4,6 +4,7 @@ const fs = require('fs');
 const https = require('https');
 const { spawn, execSync } = require('child_process');
 const { uploadToR2: uploadToR2Node } = require('./upload_to_r2');
+const { cleanTitle, cleanDescription, cleanDuration } = require('./metadata_cleaner');
 
 // Cargar .env.local si existe para facilitar la ejecución local
 try {
@@ -493,7 +494,14 @@ async function scrapeSeriesMetadata(seriesUrl, chromePath) {
         });
         
         await browser.close();
-        return metadata;
+        const urlSlug = (() => { try { return new URL(seriesUrl).pathname.split('/').filter(Boolean).pop() || ''; } catch (_) { return ''; } })();
+        const { title: cleanedTitle, extractedRating } = cleanTitle(metadata.title, { isSeries: true, slug: urlSlug });
+        return {
+            ...metadata,
+            title: cleanedTitle,
+            description: cleanDescription(metadata.description, cleanedTitle),
+            rating: metadata.rating || extractedRating || null
+        };
     } catch (e) {
         console.error("Error al extraer metadatos de serie:", e.message);
         if (browser) await browser.close();
@@ -606,7 +614,15 @@ async function scrapeMovieMetadata(movieUrl, chromePath) {
         });
         
         await browser.close();
-        return metadata;
+        const urlSlug = (() => { try { return new URL(movieUrl).pathname.split('/').filter(Boolean).pop() || ''; } catch (_) { return ''; } })();
+        const { title: cleanedTitle, extractedRating } = cleanTitle(metadata.title, { isSeries: false, slug: urlSlug });
+        return {
+            ...metadata,
+            title: cleanedTitle,
+            description: cleanDescription(metadata.description, cleanedTitle),
+            duration: cleanDuration(metadata.duration, '1h 45m'),
+            rating: metadata.rating || extractedRating || null
+        };
     } catch (e) {
         console.error("Error al extraer metadatos de película:", e.message);
         if (browser) await browser.close();

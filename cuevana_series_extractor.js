@@ -4,6 +4,7 @@ const { spawn, execSync } = require('child_process');
 const os = require('os');
 const fs = require('fs');
 const { uploadToR2: uploadToR2Node } = require('./upload_to_r2');
+const { cleanTitle, cleanDescription } = require('./metadata_cleaner');
 
 // Configuración de descifrado del sitio
 const XOR_KEY = 'a45f04ce-2394-47c3-b718-0ecd97ce51d6';
@@ -511,17 +512,19 @@ async function getSeriesMetadata(seriesUrl, seriesSlug) {
 
         // 7. Rating real (score de TMDB que Cuevana muestra en la página)
         const rating = extractRating(html);
+        const { title: cleanedTitle, extractedRating } = cleanTitle(title, { isSeries: true, slug: seriesSlug });
+        const cleanedDescription = cleanDescription(description, cleanedTitle);
         
         return {
             id: seriesSlug,
-            title,
+            title: cleanedTitle,
             poster,
             backdrop,
             year,
-            description,
+            description: cleanedDescription,
             genres,
             cast,
-            rating
+            rating: rating || extractedRating || null
         };
     } catch(e) {
         console.error("Error al extraer metadatos de la serie:", e.message);
